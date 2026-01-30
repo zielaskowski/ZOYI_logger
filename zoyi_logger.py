@@ -2,17 +2,18 @@
 
 """
 Listen on serial port for data from ZOYI ZT-703S multimeter
-start with 0xFF, 18 bytes
-Parse, thanks to https://github.com/marcinozog/ZOYI
+Data frames start with 0xFF, 18 bytes
+Parse thanks to https://github.com/marcinozog/ZOYI
 Thank you!
 
-Display on plot, after interupt output all data to stdout or file if given
+Ploting data to terminal, after interupt output all data to stdout or file if given
 """
 
 import argparse
 import os
 import sys
 
+import pandas as pd
 import serial
 
 # ==== Configuration ====
@@ -20,42 +21,43 @@ BAUD_RATE = 9600
 PORT = "/dev/ttyUSB0"
 # =======================
 # ====Global consts======
-SYNC = 0xFF
-FRAME_SIZE = 18
-BIT5 = 0x10
+# data send in frames every ~0.5sec
+SYNC = 0xFF  # frame start byte
+FRAME_SIZE = 18  # frame length
+BIT5 = 0x10  # 5th bit inform about value sign or decimal delimeter location
 # frame bytes
-DIGS = 5  # 5 bytes (from 1 to 5 included)
-MODE1 = 10
-MODE2 = 11
-UNIT1 = 15
-UNIT2 = 16
+DIGS = 5  # 5 bytes where value sit (from 1 to 5 included)
+MODE1 = 10  # 1st byte describing mode
+MODE2 = 11  # 2nd byte describing mode
+UNIT1 = 15  # 1st byte describing unit
+UNIT2 = 16  # 2nd byte describing unit
 # mappings
 UNIT = {
-    0x01: "A",
-    0x02: "V",
-    0x04: "F",
+    0x00 + 0x01: "A",
+    0x00 + 0x02: "V",
+    0x00 + 0x04: "F",
     0x40 + 0x04: "nF",
     0x80 + 0x04: "uF",
     0x0C + 0x04: "mF",
-    0x09: "mA",
-    0x0A: "mV",
+    0x00 + 0x09: "mA",
+    0x00 + 0x0A: "mV",
     0x0E + 0x40: "\u03a9",  # omega
     0x0E + 0x50: "M\u03a9",
     0x0E + 0x60: "k\u03a9",
     0x0E + 0x02: "V",
 }
 MODE = {
-    0x02 + 0x44: "AC",  #
-    0x14: "DC",
-    0x04: "AUTO",
-    0x40: "CONTINUITY",
-    0x80: "DIODE",
+    0x02 + 0x44: "AC",
+    0x00 + 0x14: "DC",
+    0x00 + 0x04: "AUTO",
+    0x00 + 0x40: "CONTINUITY",
+    0x00 + 0x80: "DIODE",
 }
 DIGITS = {
     0xEB: "0",
     0x0A: "1",
     0xAD: "2",
-    0xBF: "3",
+    0x8F: "3",
     0x4E: "4",
     0xC7: "5",
     0xE7: "6",
@@ -67,7 +69,7 @@ DIGITS = {
 
 fname = os.path.basename(sys.argv[0])
 arg_parser = argparse.ArgumentParser(
-    usage=f"python {fname} [output.csv] [port] [baud] [-a] [-h]",
+    usage=f"python {fname} [output.csv] [port] [baud] [-d] [-h]",
     description=__doc__,
     formatter_class=argparse.RawDescriptionHelpFormatter,
 )
@@ -93,6 +95,15 @@ arg_parser.add_argument(
     default=BAUD_RATE,
     help="provide baud rate for serial communication. default 115200",
 )
+
+arg_parser.add_argument(
+    "-d",
+    "--debug",
+    action="store_true",
+    default=False,
+    help="Print also raw stream for debuging purpose",
+)
+
 args = arg_parser.parse_args()
 
 
@@ -104,7 +115,16 @@ class ParseSerial:
     def __init__(self) -> None:
         self.buffer = bytearray()
         self.frame = []
-        self.data = {"value_str": "", "value_f": 0.0, "mode": "", "unit": ""}
+        self.data_row = {
+            "value": "",
+            "mode": "",
+            "unit": "",
+            "frame": "",
+        }
+        self.data = pd.DataFrame(columns=pd.Series(self.data_row.keys()))
+        self.debug_col = len(self.data.columns)
+        if not args.debug:
+            self.debug_col -= 1
 
     def parse(self, data):
         """take data stream
@@ -137,15 +157,17 @@ class ParseSerial:
         - mode
         - value
         """
-        self.data["unit"] = UNIT.get(self.frame[UNIT1] + self.frame[UNIT2], "unknown")
-        self.data["mode"] = MODE.get(self.frame[MODE1] + self.frame[MODE2], " ")
+        self.data_row["unit"] = UNIT.get(
+            self.frame[UNIT1] + self.frame[UNIT2], "unknown"
+        )
+        self.data_row["mode"] = MODE.get(self.frame[MODE1] + self.frame[MODE2], " ")
         self.decode_digit()
+        self.data_row["frame"] = " ".join(hex(b) for b in self.frame)  # for debuging
+        self.data.loc[len(self.data)] = self.data_row
 
     def decode_digit(self):
         """decode digits
         write digits as string
-        only at the end convert to float
-        float value = 99999 when "0L" or 0 when "unknown"
         """
         val = []
         for i in range(DIGS, 0, -1):
@@ -160,23 +182,34 @@ class ParseSerial:
                 bit ^= BIT5
             val.append(DIGITS.get(bit, "?"))
         if "L" in val:
-            self.data["value_str"] = "0L"
-            self.data["value_f"] = 99999
+            self.data_row["value"] = "0L"
             return
         if "?" in val:
-            self.data["value_str"] = "unknown"
-            self.data["value_f"] = 0
+            self.data_row["value"] = "unknown"
             return
-        self.data["value_str"] = "".join(val)
-        self.data["value_f"] = float(self.data["value_str"])
+        self.data_row["value"] = "".join(val)
 
+    def print(self):
+        """print data
+        10 last rows
+        clearing screen after each print
+        """
+        txt = self.data.tail(10).iloc[:, 0 : self.debug_col].to_string(index=False)
+        sys.stdout.write("\033[H\033[J")  # clear screen
+        sys.stdout.write("Ctrl+C to exit\n")
+        sys.stdout.write(txt + "\n")
+        sys.stdout.flush()
 
-def update(_):
-    parse.parse(ser.read(64))
-    print(" ".join(hex(b) for b in parse.frame[1:6]))
-    print(parse.data["value_str"])
-    print(parse.data["unit"])
-    print(parse.data["mode"])
+    def __str__(self) -> str:
+        """print whole dataframe"""
+        sys.stdout.write("\033[H\033[J")  # clear screen
+        return self.data.iloc[:, 0 : self.debug_col].to_string()
+
+    def save_csv(self, file_name: str):
+        """save data to file"""
+        if self.data.empty:
+            print("No data to save.")
+        return self.data.iloc[:, 0 : self.debug_col].to_csv(file_name)
 
 
 # set up parser
@@ -191,10 +224,16 @@ except serial.SerialException as e:
 
 try:
     print(f"Started listening to {args.port}...")
-    print("Ctrl+C to exit")
     while True:
-        update(None)
+        parse.parse(ser.read(64))
+        parse.print()
 except KeyboardInterrupt:
     print("caught Ctrl+C. Exit.")
     ser.close()
+    if args.out_file:
+        parse.save_csv(args.out_file)
+        print(f"saved to file: {args.out_file}")
+    else:
+        print(parse)
+        print("No destination file provided. Data not saved.")
     sys.exit(1)
