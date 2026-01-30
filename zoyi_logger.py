@@ -12,6 +12,7 @@ Ploting data to terminal, after interupt output all data to stdout or file if gi
 import argparse
 import os
 import sys
+from time import time
 
 import pandas as pd
 import serial
@@ -113,9 +114,12 @@ class ParseSerial:
     """
 
     def __init__(self) -> None:
+        self.time_fmt = "%H:%M:%S:%f"
         self.buffer = bytearray()
         self.frame = []
+        self.t0 = int(time() * 1000)
         self.data_row = {
+            "t_ms": 0,
             "value": "",
             "mode": "",
             "unit": "",
@@ -163,6 +167,7 @@ class ParseSerial:
         self.data_row["mode"] = MODE.get(self.frame[MODE1] + self.frame[MODE2], " ")
         self.decode_digit()
         self.data_row["frame"] = " ".join(hex(b) for b in self.frame)  # for debuging
+        self.data_row["t_ms"] = int(time() * 1000 - self.t0)
         self.data.loc[len(self.data)] = self.data_row
 
     def decode_digit(self):
@@ -225,7 +230,7 @@ except serial.SerialException as e:
 try:
     print(f"Started listening to {args.port}...")
     while True:
-        parse.parse(ser.read(64))
+        parse.parse(ser.read(FRAME_SIZE))
         parse.print()
 except KeyboardInterrupt:
     print("caught Ctrl+C. Exit.")
